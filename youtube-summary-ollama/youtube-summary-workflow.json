@@ -1,0 +1,417 @@
+{
+  "name": "youtube 重點摘要",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first();\nconst body = item.json.body || {};\nconst query = item.json.query || {};\n\nlet rawInput = body.youtubeUrl || body.url || body.text || body.videoId || query.youtubeUrl || query.url || query.videoId || \"\";\nlet replyToken = \"\";\nlet lineUserId = \"\";\n\nif (body.events && body.events.length > 0) {\n  const event = body.events[0];\n  replyToken = event.replyToken || \"\";\n  lineUserId = event.source?.userId || \"\";\n  if (event.message?.type === 'text') {\n    rawInput = event.message.text;\n  }\n}\n\nfunction extractVideoId(input) {\n  if (!input) return null;\n  input = input.trim();\n  if (/^[a-zA-Z0-9_-]{11}$/.test(input)) {\n    return input;\n  }\n  const pattern = /(?:youtube\\.com\\/(?:[^\\/]+\\/.+\\/|(?:v|e(?:mbed)?)\\/|.*[?&]v=|shorts\\/)|youtu\\.be\\/)([^\"&?\\/\\s]{11})/i;\n  const match = input.match(pattern);\n  return match ? match[1] : null;\n}\n\nconst videoId = extractVideoId(rawInput);\n\nif (!videoId) {\n  throw new Error(`無法解析 YouTube Video ID，收到的輸入為: \"${rawInput}\"`);\n}\n\nreturn [{\n  json: {\n    videoId,\n    rawInput,\n    replyToken,\n    lineUserId,\n    youtubeUrl: `https://www.youtube.com/watch?v=${videoId}`\n  }\n}];"
+      },
+      "id": "3521eab5-4475-4bd9-95c2-1af4944f9178",
+      "name": "Extract Video ID1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -560,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 取得前一個節點輸入的資料\nconst inputData = $input.first().json;\nconst videoId = inputData.videoId;\n\nif (!videoId) {\n  throw new Error(\"請提供 YouTube 影片的 videoId\");\n}\n\nconst httpRequest = this.helpers.httpRequest.bind(this);\n\nlet videoTitle = 'YouTube Video';\nlet videoChannel = '';\nlet uploadDate = '';\nlet durationFormatted = '';\nlet plainText = '';\nlet timestampedText = '';\nlet selectedLanguage = 'zh';\nlet source = 'youtube_caption';\n\n// 取得台北時間 YYYY-MM-DD HH:mm\nconst retrievedAt = new Intl.DateTimeFormat('sv-SE', {\n  timeZone: 'Asia/Taipei',\n  year: 'numeric',\n  month: '2-digit',\n  day: '2-digit',\n  hour: '2-digit',\n  minute: '2-digit',\n  hour12: false\n}).format(new Date());\n\nfunction formatDuration(totalSeconds) {\n  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));\n  if (!sec) return '';\n  const hrs = Math.floor(sec / 3600);\n  const mins = Math.floor((sec % 3600) / 60);\n  const secs = sec % 60;\n  const pad = n => String(n).padStart(2, '0');\n  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;\n}\n\nfunction formatTimestampMs(ms) {\n  const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));\n  const hrs = Math.floor(sec / 3600);\n  const mins = Math.floor((sec % 3600) / 60);\n  const secs = sec % 60;\n  const pad = n => String(n).padStart(2, '0');\n  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;\n}\n\nfunction buildTimestampedBullets(segments, intervalMs = 15000, maxBucketChars = 150) {\n  if (!segments || segments.length === 0) return '';\n  const bullets = [];\n  let bucketStartMs = segments[0].startMs;\n  let bucketText = '';\n\n  for (const seg of segments) {\n    const t = (seg.text || '').replace(/\\s+/g, ' ').trim();\n    if (!t) continue;\n\n    if (bucketText && ((seg.startMs - bucketStartMs) >= intervalMs || (bucketText.length + t.length) > maxBucketChars)) {\n      bullets.push(`- \\`${formatTimestampMs(bucketStartMs)}\\` ${bucketText.trim()}`);\n      bucketStartMs = seg.startMs;\n      bucketText = t;\n    } else {\n      bucketText = bucketText ? `${bucketText} ${t}` : t;\n    }\n  }\n  if (bucketText.trim()) {\n    bullets.push(`- \\`${formatTimestampMs(bucketStartMs)}\\` ${bucketText.trim()}`);\n  }\n  return bullets.join('\\n');\n}\n\n// 輔助函式：透過本機微服務 (yt-dlp + mlx-whisper) 轉錄音訊\nasync function fallbackToLocalTranscription(currentTitle) {\n  console.log(`[Fetch Transcript] 啟用本機音訊轉錄微服務 (yt-dlp + mlx-whisper) 處理影片: ${videoId}`);\n  const targetUrl = inputData.youtubeUrl || `https://www.youtube.com/watch?v=${videoId}`;\n\n  const localResp = await httpRequest({\n    method: 'POST',\n    url: 'http://host.docker.internal:8765/transcribe',\n    body: {\n      url: targetUrl,\n      videoId: videoId\n    },\n    json: true,\n    timeout: 300000 // 5 分鐘超時\n  });\n\n  if (!localResp || !localResp.plain_transcript) {\n    throw new Error('本機音訊轉錄微服務未能取得有效逐字稿。');\n  }\n\n  return {\n    title: localResp.title || currentTitle || 'YouTube Video',\n    channel: localResp.channel || videoChannel || '',\n    uploadDate: localResp.upload_date || uploadDate || '',\n    duration: localResp.duration ? formatDuration(localResp.duration) : durationFormatted,\n    language: localResp.language || 'zh',\n    plainText: localResp.plain_transcript,\n    timestampedText: localResp.timestamped_transcript || '',\n    source: 'mlx_whisper'\n  };\n}\n\ntry {\n  // 1. 抓取 YouTube 影片頁面\n  const watchHtml = await httpRequest({\n    method: 'GET',\n    url: `https://www.youtube.com/watch?v=${videoId}`,\n    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }\n  });\n\n  const keyMatch = watchHtml.match(/\"INNERTUBE_API_KEY\":\"([^\"]+)\"/);\n  if (!keyMatch) {\n    throw new Error('無法取得 YouTube API Key (可能需要登入或該影片受限)');\n  }\n  const apiKey = keyMatch[1];\n\n  const titleMatch = watchHtml.match(/<title>([^<]+)<\\/title>/);\n  if (titleMatch) {\n    videoTitle = titleMatch[1].replace(' - YouTube', '').trim();\n  }\n\n  // 2. 呼叫 Innertube Player 端點\n  const playerData = await httpRequest({\n    method: 'POST',\n    url: `https://www.youtube.com/youtubei/v1/player?key=${apiKey}`,\n    body: {\n      context: {\n        client: {\n          clientName: 'ANDROID',\n          clientVersion: '20.10.38'\n        }\n      },\n      videoId: videoId\n    },\n    json: true\n  });\n\n  // 擷取影片 Metadata（標題、頻道、片長、上架日期）\n  const details = playerData?.videoDetails || {};\n  const micro = playerData?.microformat?.playerMicroformatRenderer || {};\n  if (details.title) videoTitle = details.title;\n  if (details.author) videoChannel = details.author;\n  if (details.lengthSeconds) durationFormatted = formatDuration(details.lengthSeconds);\n  const rawDate = micro.publishDate || micro.uploadDate || '';\n  if (rawDate) uploadDate = String(rawDate).slice(0, 10);\n\n  const captionTracks = playerData?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];\n  if (captionTracks.length === 0) {\n    throw new Error('這部影片已關閉字幕功能，或 YouTube 未提供可用字幕。');\n  }\n\n  // 擴充支援語言優先序：繁中、簡中、中文、英、日、韓\n  const languages = ['zh-TW', 'zh-Hant', 'zh-Hans', 'zh', 'en', 'ja', 'ko'];\n  let selectedTrack = captionTracks[0];\n  for (const lang of languages) {\n    const found = captionTracks.find(t => t.languageCode === lang || t.languageCode.startsWith(lang));\n    if (found) {\n      selectedTrack = found;\n      break;\n    }\n  }\n  selectedLanguage = selectedTrack.languageCode || 'zh';\n\n  // 3. 取得並解析字幕內容（同時保留時間戳）\n  try {\n    const cleanUrl = selectedTrack.baseUrl.replace(/&fmt=[^&]*/g, '');\n    const transcriptUrl = cleanUrl + '&fmt=json3';\n\n    const transcriptData = await httpRequest({\n      method: 'GET',\n      url: transcriptUrl,\n      json: true\n    });\n\n    if (transcriptData && transcriptData.events) {\n      const timedSegments = [];\n      for (const event of transcriptData.events) {\n        if (!event.segs) continue;\n        const text = event.segs.map(seg => seg.utf8 || '').join('').replace(/\\n/g, ' ').trim();\n        if (text.length > 0) {\n          timedSegments.push({ startMs: event.tStartMs || 0, text });\n        }\n      }\n      plainText = timedSegments.map(s => s.text).join('\\n');\n      timestampedText = buildTimestampedBullets(timedSegments);\n    }\n  } catch (error) {\n    console.log('JSON3 處理失敗，啟用 XML 備用方案');\n  }\n\n  if (!plainText || plainText.trim() === '') {\n    const xmlData = await httpRequest({\n      method: 'GET',\n      url: selectedTrack.baseUrl,\n      json: false\n    });\n\n    const xmlSegments = [];\n    const regex = /<text\\s+start=\"([\\d.]+)\"[^>]*>([\\s\\S]*?)<\\/text>/g;\n    let m;\n    while ((m = regex.exec(xmlData)) !== null) {\n      const startMs = Math.round(parseFloat(m[1]) * 1000);\n      const decoded = m[2]\n        .replace(/<[^>]+>/g, ' ')\n        .replace(/&amp;/g, '&')\n        .replace(/&quot;/g, '\"')\n        .replace(/&#39;/g, \"'\")\n        .replace(/&lt;/g, '<')\n        .replace(/&gt;/g, '>')\n        .replace(/\\s+/g, ' ')\n        .trim();\n      if (decoded) {\n        xmlSegments.push({ startMs, text: decoded });\n      }\n    }\n\n    if (xmlSegments.length > 0) {\n      plainText = xmlSegments.map(s => s.text).join('\\n');\n      timestampedText = buildTimestampedBullets(xmlSegments);\n    } else {\n      plainText = xmlData\n        .replace(/<[^>]+>/g, ' ')\n        .replace(/&amp;/g, '&')\n        .replace(/&quot;/g, '\"')\n        .replace(/&#39;/g, \"'\")\n        .replace(/\\s+/g, ' ')\n        .trim();\n    }\n  }\n\n  if (!plainText || plainText.trim() === '') {\n    throw new Error('字幕軌道存在，但文字提取失敗。');\n  }\n\n} catch (err) {\n  console.log(`[Fetch Transcript] 官方字幕獲取未果: ${err.message}，轉向本機音訊轉錄微服務...`);\n  const localRes = await fallbackToLocalTranscription(videoTitle);\n  videoTitle = localRes.title;\n  videoChannel = localRes.channel;\n  uploadDate = localRes.uploadDate;\n  durationFormatted = localRes.duration;\n  selectedLanguage = localRes.language;\n  plainText = localRes.plainText;\n  timestampedText = localRes.timestampedText;\n  source = localRes.source;\n}\n\n// 4. 將資料往後傳遞\nreturn [{\n  json: {\n    ...inputData,\n    title: videoTitle,\n    channel: videoChannel,\n    upload_date: uploadDate,\n    duration: durationFormatted,\n    retrieved_at: retrievedAt,\n    language: selectedLanguage,\n    plain_transcript: plainText,\n    timestamped_transcript: timestampedText,\n    source: source\n  }\n}];"
+      },
+      "id": "1c57efea-2470-4225-b67b-d5556899a317",
+      "name": "Fetch YouTube Transcript1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -336,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=你是一個極具條理的專業內容分析與摘要專家。請依據提供的 YouTube 影片逐字稿，完成兩項核心任務：\n\n【任務一：內容主題辨識】\n請直接分析以下逐字稿。\n\n重要規則：\n1. 不要重新輸出逐字稿。\n2. 不要複製原文。\n3. 僅輸出分析結果。\n4. 如果非中文則翻譯為台灣習慣用語的繁體中文\n5. 僅輸出 Markdown 摘要。\n\n請先產出：\n# 主題段落分析\n\n格式：\n| 主題 | 重點 |\n|------|------|\n\n再產出：\n# 結構化摘要\n## 定義與背景\n## 主要特徵\n## 實作細節\n## 優缺點\n\n影片標題：{{ $json.title }}\n逐字稿：\n{{ $json.plain_transcript }}\n\n【任務二：結構化摘要】\n針對整體內容，嚴格遵循下列規範用台灣習慣用語的繁體中文建立一份結構化摘要：\n1. 使用二級標題（##）將內容拆分為主要主題。\n2. 在每個標題底下：\n   - 僅列出最核心的概念與關鍵重點\n   - 使用項目符號（Bullet points）以保持條理清晰\n   - 說明需簡潔扼要\n   - 保留技術層面的精確性\n   - 使用粗體標示關鍵術語\n3. 請嚴格按照以下順序組織資訊：\n   - 定義與背景（Definition/Background）\n   - 主要特徵（Main characteristics）\n   - 實作細節（Implementation details）\n   - 優缺點（Advantages/Disadvantages）\n4. 格式規範：\n   - 採用 Markdown 語法排版\n   - 項目符號需保持單層結構（嚴禁使用巢狀縮排）\n   - 使用 **術語** 標註重要專有名詞\n   - 涉及比較性質的內容時，請使用表格呈現\n   - 納入相關的技術細節\n\n---\n影片標題：{{ $json.title }}\n影片網址：{{ $json.youtubeUrl }}\n語言代碼：{{ $json.language }}\n\n逐字稿文本：\n{{ $json.plain_transcript }}"
+      },
+      "id": "85734315-6b8e-465b-8944-c2d52f9132ab",
+      "name": "Summarize & Analyze Transcript1",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.5,
+      "position": [
+        -112,
+        16
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// 智慧分段備援（參考 video-transcript-markdown 的 toParagraphs 規則）\nfunction toParagraphs(rawText, maxChars = 600) {\n  if (!rawText) return '';\n  const cleaned = rawText.replace(/\\r\\n/g, '\\n').trim();\n  if (cleaned.split(/\\n{2,}/).length > 2) return cleaned;\n\n  const flat = cleaned.replace(/\\s*\\n+\\s*/g, ' ').replace(/\\s{2,}/g, ' ').trim();\n  const hasPunctuation = /[。！？!?…]/.test(flat);\n\n  let units = [];\n  if (hasPunctuation) {\n    units = flat.match(/[^。！？!?…]+[。！？!?…]+|[^。！？!?…]+$/g) || [flat];\n  } else {\n    const markers = /(那我們|接下來|所以呢|廢話不多說|也就是說|換句話說|另外呢|再來就是|總而言之|總結來說|首先呢|第一個|第二個|第三個|最後呢|但是呢|不過呢|其實呢|因此呢)/g;\n    units = flat.replace(markers, '\\n$1').split('\\n').map(s => s.trim()).filter(Boolean);\n  }\n\n  const paragraphs = [];\n  let current = '';\n  for (const u of units) {\n    const piece = u.trim();\n    if (!piece) continue;\n    if (current && (current.length + piece.length) > maxChars) {\n      paragraphs.push(current.trim());\n      current = piece;\n    } else {\n      current = current ? `${current}${hasPunctuation ? '' : ' '}${piece}` : piece;\n    }\n    while (current.length > maxChars * 1.4) {\n      paragraphs.push(current.slice(0, maxChars).trim());\n      current = current.slice(maxChars).trim();\n    }\n  }\n  if (current.trim()) paragraphs.push(current.trim());\n  return paragraphs.join('\\n\\n');\n}\n\n// 1. 取得兩個平行 LLM 節點的輸出（摘要 + 整理後的完整逐字稿）\nconst summaryOutput = $('Summarize & Analyze Transcript1').first()?.json || {};\nconst summaryText = summaryOutput.text || '摘要生成失敗。';\n\nconst videoData = $('Fetch YouTube Transcript1').first()?.json || {};\nconst title = videoData.title || 'YouTube 重點摘要';\nconst youtubeUrl = videoData.youtubeUrl || '';\nconst replyToken = videoData.replyToken || '';\n\nconst polishedOutput = $('Polish Transcript').first()?.json || {};\nconst polishedText = (typeof polishedOutput.text === 'string' && polishedOutput.text.trim())\n  ? polishedOutput.text.trim()\n  : '';\nconst fullTranscript = polishedText\n  ? polishedText\n  : (videoData.plain_transcript ? toParagraphs(videoData.plain_transcript, 600) : '無法取得逐字稿。');\n\n// 2. 準備 Google Doc 標題、Metadata 表格與完整 Markdown 內容\nconst docTitle = title;\nconst sourceLabel = videoData.source === 'mlx_whisper'\n  ? '本機音訊轉錄 (mlx-whisper)'\n  : `YouTube 字幕 (${videoData.language || 'auto'})`;\n\nconst metadataTable = [\n  '| 項目 | 內容 |',\n  '|------|------|',\n  `| 頻道 | ${videoData.channel || '未知'} |`,\n  `| 上架日期 | ${videoData.upload_date || '未知'} |`,\n  `| 片長 | ${videoData.duration || '未知'} |`,\n  `| 逐字稿來源 | ${sourceLabel} |`,\n  `| 原文連結 | ${youtubeUrl || '無'} |`,\n  `| 擷取時間 | ${videoData.retrieved_at || ''} |`\n].join('\\n');\n\nconst docSections = [\n  `# ${title}`,\n  '',\n  metadataTable,\n  '',\n  '---',\n  '',\n  '# 重點摘要',\n  '',\n  summaryText,\n  '',\n  '---',\n  '',\n  '# 完整逐字稿',\n  '',\n  fullTranscript\n];\n\nif (videoData.timestamped_transcript && videoData.timestamped_transcript.trim()) {\n  docSections.push(\n    '',\n    '---',\n    '',\n    '# 逐字稿（附時間戳）',\n    '',\n    videoData.timestamped_transcript.trim()\n  );\n}\n\nconst docContent = docSections.join('\\n');\n\nconst boundary = 'n8n_gdoc_boundary_2026';\nconst metadata = JSON.stringify({\n  name: docTitle,\n  mimeType: 'application/vnd.google-apps.document',\n  parents: ['YOUR_GOOGLE_DRIVE_FOLDER_ID']\n});\nconst multipartBody = [\n  `--${boundary}`,\n  'Content-Type: application/json; charset=UTF-8',\n  '',\n  metadata,\n  `--${boundary}`,\n  'Content-Type: text/markdown; charset=UTF-8',\n  '',\n  docContent,\n  `--${boundary}--`,\n  ''\n].join('\\r\\n');\n\nif (!replyToken) {\n  return [{\n    json: {\n      status: 'success',\n      replyToken: '',\n      title,\n      youtubeUrl,\n      summaryText,\n      fullTranscript,\n      docTitle,\n      docContent,\n      multipartBody,\n      lineMessagesArray: []\n    }\n  }];\n}\n\n// 3. 準備 LINE 的 messages 陣列\nconst messages = [\n  {\n    type: \"text\",\n    text: `【重點摘要】\\n${title}\\n\\n${summaryText}`.substring(0, 4800)\n  }\n];\n\n// 4. 切割整理後的逐字稿 (Chunking)\nconst chunkSize = 4500;\nlet currentPosition = 0;\n\nwhile (currentPosition < fullTranscript.length && messages.length < 5) {\n  let chunk = fullTranscript.substring(currentPosition, currentPosition + chunkSize);\n  const partNumber = messages.length;\n  const chunkText = `【完整逐字稿 - Part ${partNumber}】\\n\\n${chunk}`;\n\n  messages.push({\n    type: \"text\",\n    text: chunkText.substring(0, 4800)\n  });\n\n  currentPosition += chunkSize;\n}\n\nif (currentPosition < fullTranscript.length) {\n  messages[4].text += \"\\n\\n(因 LINE 長度限制，後續逐字稿已截斷。)\";\n}\n\n// 5. 回傳給後續節點\nreturn [{\n  json: {\n    status: 'success',\n    replyToken,\n    title,\n    youtubeUrl,\n    summaryText,\n    fullTranscript,\n    docTitle,\n    docContent,\n    multipartBody,\n    lineMessagesArray: messages\n  }\n}];"
+      },
+      "id": "136bfd76-28ce-406f-8738-7dac2ceff035",
+      "name": "Format Response1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        464,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "check-line-reply",
+              "leftValue": "={{ $json.replyToken }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3a4a1a3d-aeba-4aab-864e-57af828ec243",
+      "name": "Has LINE ReplyToken?1",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1136,
+        368
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.line.me/v2/bot/message/reply",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ \"replyToken\": $json.replyToken, \"messages\": $json.lineMessagesArray }) }}",
+        "options": {}
+      },
+      "id": "5b7617c7-5204-4e63-9e54-a0687e7514ee",
+      "name": "Send LINE Reply1",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1360,
+        336
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_LINE_CREDENTIAL_ID",
+          "name": "LINE Messaging API Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "b6f6e5e8-da10-4d7c-a017-6cfb1115d5a0",
+      "name": "Respond to Webhook1",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1136,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "your-webhook-path",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "52c3f24a-b3ea-4d1d-9e31-572053b70e69",
+      "name": "Webhook",
+      "webhookId": "YOUR_WEBHOOK_ID",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -784,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const docData = $input.first().json;\nconst prev = $('Format Response1').first().json;\n\nconst docId = docData.id || '';\nconst googleDocUrl = docData.webViewLink || (docId ? `https://docs.google.com/document/d/${docId}/edit` : '');\n\nconst messages = Array.isArray(prev.lineMessagesArray)\n  ? prev.lineMessagesArray.map(m => ({ ...m }))\n  : [];\n\nif (googleDocUrl) {\n  const linkHeader = `📄 Google 文件（完整摘要與逐字稿）：\\n${googleDocUrl}`;\n  if (messages.length > 0 && messages[0].type === 'text') {\n    messages[0].text = `${linkHeader}\\n\\n${messages[0].text}`.substring(0, 4800);\n  } else {\n    messages.push({\n      type: 'text',\n      text: linkHeader\n    });\n  }\n}\n\nreturn [{\n  json: {\n    status: prev.status || 'success',\n    replyToken: prev.replyToken || '',\n    title: prev.title || '',\n    youtubeUrl: prev.youtubeUrl || '',\n    googleDocId: docId,\n    googleDocUrl,\n    summaryText: prev.summaryText || '',\n    fullTranscript: prev.fullTranscript || '',\n    lineMessagesArray: messages\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        912,
+        272
+      ],
+      "id": "142235a2-9757-46ee-9271-e7e1a30fed78",
+      "name": "Attach Google Doc Link"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "multipart/related; boundary=n8n_gdoc_boundary_2026",
+        "body": "={{ $json.multipartBody }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        688,
+        272
+      ],
+      "id": "0356d644-458d-4c2b-8fb8-8e609d08b598",
+      "name": "Create Google Doc",
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "YOUR_GOOGLE_DRIVE_CREDENTIAL_ID",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=# 角色設定\n你是一位專業的文字編輯與紀錄整理專家，擅長將口語化的語音逐字稿整理為邏輯清晰、易於閱讀的結構化文章。\n\n# 任務目標\n請將以下「原始逐字稿」整理為包含「層級標題」、「正確標點符號」與「合理段落」的結構化文字。\n\n# 處理規則\n1. **標點與錯字修正**：補上正確的台灣正體中文全形標點符號，並依據上下文修正明顯的語音辨識同音錯字。\n2. **清理口語贅字**：刪除無意義的語助詞與口吃（如：嗯、啊、那個、就是說、然後、對對對），使語句通順，但**保留講者原本的語氣與專業用詞**。\n3. **建立結構與標題**：\n   - 依據討論主題的轉換進行分段。\n   - 為每個主要段落加上簡潔明確的「大標題（##）」與「次標題（###）」。\n   - 適合條列呈現的資訊（如步驟、條件、清單），請改以「條列式（Bullet points）」呈現。\n4. **忠於原意（嚴格限制）**：\n   - **禁止摘要或大幅刪減內容**，請保留所有實質資訊、數據、專有名詞與觀點。\n   - 禁止自行腦補或編造逐字稿中未提及的資訊；若原文有模糊不清處，請標註 `[原音模糊]`。\n\n# 輸出格式\n請直接輸出整理後的結構化文字，無須加上開場白或結尾說明。\n\n---\n影片標題：{{ $json.title }}\n原始逐字稿：\n{{ $json.plain_transcript }}",
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        -112,
+        416
+      ],
+      "id": "145a7f1b-d641-483b-8298-0f8572efddb6",
+      "name": "Polish Transcript",
+      "retryOnFail": true,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        240,
+        272
+      ],
+      "id": "3946dd26-e45b-44dd-ace1-52abc2c9eb6c",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "model": "qwen3.8-32k:latest",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        -48,
+        256
+      ],
+      "id": "d4300a93-5cc2-4d3b-9215-f80490552547",
+      "name": "Ollama Chat Model",
+      "credentials": {
+        "ollamaApi": {
+          "id": "YOUR_OLLAMA_CREDENTIAL_ID",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "qwen3.8-32k:latest",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        -192,
+        624
+      ],
+      "id": "d13cf87d-5f66-476b-ae66-02a29e7062cd",
+      "name": "Ollama Chat Model1",
+      "credentials": {
+        "ollamaApi": {
+          "id": "YOUR_OLLAMA_CREDENTIAL_ID",
+          "name": "Ollama account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Extract Video ID1": {
+      "main": [
+        [
+          {
+            "node": "Fetch YouTube Transcript1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch YouTube Transcript1": {
+      "main": [
+        [
+          {
+            "node": "Summarize & Analyze Transcript1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Polish Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize & Analyze Transcript1": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Response1": {
+      "main": [
+        [
+          {
+            "node": "Create Google Doc",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has LINE ReplyToken?1": {
+      "main": [
+        [
+          {
+            "node": "Send LINE Reply1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Video ID1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Google Doc Link": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Has LINE ReplyToken?1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Google Doc": {
+      "main": [
+        [
+          {
+            "node": "Attach Google Doc Link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Polish Transcript": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Format Response1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Summarize & Analyze Transcript1",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama Chat Model1": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Polish Transcript",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true,
+    "saveExecutionProgress": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "nodeGroups": [],
+  "tags": []
+}
